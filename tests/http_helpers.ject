@@ -1,0 +1,67 @@
+import "../src/lib" as web
+
+let req = web.request("GET", "/search?tag=red&tag=blue&bare&name=Jos%C3%A9+S&eq=a%3Db&&=x")
+let query = web.query_params(req)
+assert(req.query == "tag=red&tag=blue&bare&name=Jos%C3%A9+S&eq=a%3Db&&=x")
+assert(query.tag == ["red", "blue"])
+assert(query.bare == [""])
+assert(query.name == ["José S"])
+assert(query.eq == ["a=b"])
+assert(query[""] == ["x"])
+assert(web.query_params(web.request("GET", "/")) == {})
+
+let form = web.request("POST", "/example", headers={"content-type": ["Application/X-Www-Form-Urlencoded; charset=UTF-8"]}, body="x=1&x=2&space=foo+bar")
+assert(web.form_params(form).x == ["1", "2"])
+assert(web.form_params(form).space == ["foo bar"])
+let errors = 0
+for raw in ["x=%", "x=%F", "x=%GG", "x=%FF"] do
+    try
+        web.query_params(web.request("GET", "/?" + raw))
+    catch _
+        errors += 1
+    end
+end
+try
+    web.form_params(req)
+catch _
+    errors += 1
+end
+try
+    web.form_params(web.request("POST", "/", headers={"content-type": ["application/json"]}, body="x=3"))
+catch _
+    errors += 1
+end
+assert(errors == 6)
+
+let app = web.router()
+let events = []
+web.route(app, "GET", "/:name", fn(request)
+    events.push("route")
+    return web.text(request.params.name)
+end)
+web.middleware(app, fn(request, next)
+    events.push("outer-before")
+    let result = next(request)
+    events.push("outer-after")
+    return result
+end)
+web.middleware(app, fn(request, next)
+    if request.params.name == "blocked" then
+        return web.text("blocked", status=403)
+    end
+    events.push("inner-before")
+    let result = next(request)
+    events.push("inner-after")
+    return result
+end)
+let response = web.dispatch(app, web.request("GET", "/alice"))
+assert(response.status == 200 and response.body == "alice")
+assert(events == ["outer-before", "inner-before", "route", "inner-after", "outer-after"])
+assert(web.dispatch(app, web.request("GET", "/blocked")).status == 403)
+assert(events == ["outer-before", "inner-before", "route", "inner-after", "outer-after", "outer-before", "outer-after"])
+assert(web.dispatch(app, web.request("POST", "/alice")).status == 405)
+
+# These are ordinary user-defined field names.
+let tags = web.query_params(web.request("GET", "/?%24ject_resource=value&%24ject_float=23"))
+assert(tags["\$ject_resource"] == ["value"])
+assert(tags["\$ject_float"] == ["23"])

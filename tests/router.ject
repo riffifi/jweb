@@ -1,0 +1,55 @@
+import "../src/lib" as web
+import "json" as codec
+
+let app = web.router()
+web.route(app, "GET", "/users/:id", fn(req) -> web.json({id: req.params.id, query: req.query}))
+web.route(app, "GET", "/users/new", fn(_req) -> web.text("new user"))
+web.route(app, "POST", "/users/new", fn(req) -> web.json(web.read_json(req), 201))
+web.route(app, "HEAD", "/users/new", fn(_req) -> web.response(201))
+web.route(app, "GET", "/a/:middle/end", fn(_req) -> web.text("left literal"))
+web.route(app, "GET", "/:start/b/end", fn(_req) -> web.text("right literal"))
+web.route(app, "GET", "/boom", fn(_req)
+    throw "handler bug"
+end)
+
+let literal = web.dispatch(app, web.request("GET", "/users/new"))
+assert(literal.body == "new user", "literal wins over a parameter")
+assert(literal.headers["content-type"] == "text/plain; charset=utf-8")
+let parameter = web.dispatch(app, web.request("GET", "/users/%C3%A1?n=x?y"))
+assert(parameter.status == 200)
+let payload = codec.parse_json(parameter.body)
+assert(payload.id == "%C3%A1" and payload.query == "n=x?y")
+assert(web.dispatch(app, web.request("GET", "/a/b/end")).body == "left literal")
+assert(web.dispatch(app, web.request("HEAD", "/users/new")).status == 201)
+assert(web.dispatch(app, web.request("HEAD", "/users/23")).status == 200)
+assert(web.dispatch(app, web.request("GET", "/users/")).status == 404)
+assert(web.dispatch(app, web.request("GET", "/missing")).status == 404)
+let wrong = web.dispatch(app, web.request("DELETE", "/users/new"))
+assert(wrong.status == 405 and wrong.headers.allow == "GET, HEAD, POST")
+let created = web.dispatch(app, web.request("POST", "/users/new", body="{\"id\":7}"))
+assert(created.status == 201 and codec.parse_json(created.body).id == 7)
+let failed = web.dispatch(app, web.request("GET", "/boom"))
+assert(failed.status == 500 and failed.body == "Internal Server Error")
+let bad = 0
+try
+    web.route(app, "GET", "/users/:code", fn(_req) -> web.text("duplicate"))
+catch _
+    bad += 1
+end
+try
+    web.route(app, "GET", "/:id/:id", fn(_req) -> web.text("duplicate capture"))
+catch _
+    bad += 1
+end
+assert(bad == 2)
+
+let listener = web.listen()
+assert(web.port(listener) > 0)
+assert(not web.serve_one(app, listener, timeout_ms=0))
+web.close(listener)
+try
+    web.port(listener)
+catch _
+    bad += 1
+end
+assert(bad == 3)
