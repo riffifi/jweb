@@ -1,0 +1,40 @@
+import "../src/lib" as web
+import "system" as system
+
+let app = web.router()
+web.route(app, "GET", "/", fn(_request) -> web.text("Hello from Ject"))
+web.route(app, "GET", "/hello/:name", fn(req) -> web.json({hello: req.params.name, query: req.query}))
+web.route(app, "POST", "/echo", fn(req)
+    try
+        return web.json({echo: web.read_json(req)}, status=201)
+    catch _
+        return web.json({error: "expected a JSON body"}, status=400)
+    end
+end)
+web.route(app, "GET", "/query", fn(req)
+    try
+        return web.json(web.query_params(req))
+    catch _
+        return web.json({error: "invalid query encoding"}, status=400)
+    end
+end)
+web.middleware(app, fn(req, next)
+    let out = next(req)
+    let headers = out.headers
+    headers["x-jweb-demo"] = "local"
+    return out
+end)
+
+let args = system.args()
+let chosen_port = 8080
+let max = nil
+if len(args) > 0 then
+    chosen_port = to_int(args[0])
+end
+if len(args) > 1 then
+    max = to_int(args[1])
+end
+let listener = web.listen(chosen_port)
+print "Listening on http://127.0.0.1:${web.port(listener)}"
+web.serve(app, listener, max_connections=max)
+web.close(listener)
