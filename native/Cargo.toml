@@ -1,0 +1,13 @@
+[package]
+name = "jweb"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ject-native = { path = "ject-native" }
+httparse = "1.10"
+serde_json = "1"
