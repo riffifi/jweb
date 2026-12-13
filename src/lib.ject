@@ -1,0 +1,259 @@
+import "@native/jweb" as native
+import "json" as codec
+import "string" as str
+
+export const VERSION = "0.2.0"
+const ALLOWED_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+const PARAM_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+
+export fn router()
+    return {routes: [], layers: []}
+end
+
+# Wrap every matched route (including routes registered before this layer).
+export fn middleware(app, layer)
+    assert(type_of(layer) == "function" or type_of(layer) == "lambda", "middleware must be a function")
+    assert(len(app.layers) < 32, "middleware count exceeds 32")
+    app.layers.push(layer)
+    return app
+end
+
+fn parts(path)
+    if path == "/" then
+        return []
+    end
+    return split(substring(path, 1, len(path)), "/")
+end
+
+fn valid_name(name)
+    if len(name) == 0 then
+        return false
+    end
+    for i in 0..len(name) do
+        if not (char_at(name, i) in PARAM_CHARS) then
+            return false
+        end
+    end
+    return true
+end
+
+# Patterns support whole-segment parameters, for example /users/:id.
+export fn route(app, method, pattern, handler)
+    assert(method in ALLOWED_METHODS, "unsupported route method")
+    assert(type_of(handler) == "function" or type_of(handler) == "lambda", "route handler must be a function")
+    assert(type_of(pattern) == "string" and str.starts_with(pattern, "/"), "route path must start with /")
+    assert(len(pattern) <= 4096 and not ("?" in pattern) and not ("#" in pattern), "invalid route path")
+    assert(len(app.routes) < 256, "route count exceeds 256")
+    let segments = parts(pattern)
+    assert(len(segments) <= 32, "route pattern has more than 32 segments")
+    let names = {}
+    let shape = []
+    let score = 0
+    for segment in segments do
+        assert(segment != "", "empty route segment")
+        score *= 2
+        if str.starts_with(segment, ":") then
+            let name = substring(segment, 1, len(segment))
+            assert(valid_name(name) and not (name in names), "invalid or repeated parameter name")
+            names[name] = true
+            shape.push(":")
+        else
+            shape.push(segment)
+            score += 1
+        end
+    end
+    for old in app.routes do
+        assert(old.method != method or old.shape != shape, "duplicate route shape for method")
+    end
+    app.routes.push({method: method, segments: segments, shape: shape, score: score, handler: handler})
+    return app
+end
+
+export fn request(method, target, headers=nil, body="")
+    assert(type_of(method) == "string" and type_of(target) == "string" and str.starts_with(target, "/"), "invalid request target or method")
+    assert(type_of(body) == "string", "request body must be text")
+    if headers == nil then
+        headers = {}
+    end
+    assert(type_of(headers) == "dictionary", "headers must be a dictionary")
+    let separator = str.find(target, "?", 0)
+    let path = target
+    let query = ""
+    if separator >= 0 then
+        path = substring(target, 0, separator)
+        query = substring(target, separator + 1, len(target))
+    end
+    return {method: method, target: target, path: path, query: query, headers: headers, body: body, params: {}}
+end
+
+export fn response(status, body="", headers=nil)
+    assert(type_of(status) == "integer" and status >= 200 and status <= 599, "response status must be 200..599")
+    assert(type_of(body) == "string", "response body must be text")
+    if headers == nil then
+        headers = {}
+    end
+    assert(type_of(headers) == "dictionary", "response headers must be a dictionary")
+    return {status: status, headers: headers, body: body}
+end
+
+export fn text(body, status=200)
+    return response(status, body, {"content-type": "text/plain; charset=utf-8"})
+end
+
+export fn json(value, status=200)
+    return response(status, codec.to_json(value), {"content-type": "application/json; charset=utf-8"})
+end
+
+export fn read_json(req)
+    return codec.parse_json(req.body)
+end
+
+fn dictionary_entries(entries)
+    let values = {}
+    for pair in entries do
+        values[pair[0]] = pair[1]
+    end
+    return values
+end
+
+export fn query_params(req)
+    return dictionary_entries(native.decode_query(req.query))
+end
+
+export fn form_params(req)
+    let header = req.headers["content-type"]
+    assert(type_of(header) == "array" and len(header) == 1, "expected one form Content-Type header")
+    let media = trim(split(lower(header[0]), ";")[0])
+    assert(media == "application/x-www-form-urlencoded", "expected application/x-www-form-urlencoded")
+    return dictionary_entries(native.decode_form(req.body))
+end
+
+fn capture(segments, incoming)
+    if len(segments) != len(incoming) then
+        return nil
+    end
+    let parameters = {}
+    for idx in 0..len(segments) do
+        let segment = segments[idx]
+        let actual = incoming[idx]
+        if str.starts_with(segment, ":") then
+            if actual == "" then
+                return nil
+            end
+            let name = substring(segment, 1, len(segment))
+            parameters[name] = actual
+        elseif actual != segment then
+            return nil
+        end
+    end
+    return parameters
+end
+
+fn run_layers(layers, index, endpoint, req)
+    if index == len(layers) then
+        return endpoint(req)
+    end
+    let layer = layers[index]
+    let next = fn(replacement) -> run_layers(layers, index + 1, endpoint, replacement)
+    return layer(req, next)
+end
+
+fn execute(app, candidate, original, parameters)
+    let req = {
+        method: original.method, target: original.target, path: original.path,
+        query: original.query, headers: original.headers, body: original.body,
+        params: parameters
+    }
+    try
+        let out = run_layers(app.layers, 0, candidate.handler, req)
+        return response(out.status, out.body, out.headers)
+    catch _
+        return text("Internal Server Error", status=500)
+    end
+end
+
+export fn dispatch(app, req)
+    let incoming = parts(req.path)
+    let chosen = nil
+    let chosen_params = nil
+    let allowed = []
+    let allow_seen = {}
+    let best_score = -1
+    for candidate in app.routes do
+        let parameters = capture(candidate.segments, incoming)
+        if parameters == nil then
+            continue
+        end
+        let method = candidate.method
+        if not (method in allow_seen) then
+            allow_seen[method] = true
+            allowed.push(method)
+        end
+        if method == "GET" and not ("HEAD" in allow_seen) then
+            allow_seen["HEAD"] = true
+            allowed.push("HEAD")
+        end
+        let score = candidate.score
+        if method == req.method then
+            score += 4294967296
+        elseif not (method == "GET" and req.method == "HEAD") then
+            continue
+        end
+        if score > best_score then
+            best_score = score
+            chosen = candidate
+            chosen_params = parameters
+        end
+    end
+    if chosen != nil then
+        return execute(app, chosen, req, chosen_params)
+    end
+    if len(allowed) > 0 then
+        return response(405, "Method Not Allowed", {"allow": join(allowed, ", "), "content-type": "text/plain; charset=utf-8"})
+    end
+    return text("Not Found", status=404)
+end
+
+export fn listen(port=0)
+    return native.listen(port)
+end
+
+export fn port(listener)
+    return native.port(listener)
+end
+
+export fn close(listener)
+    native.close(listener)
+end
+
+# Returns false only when there was no connection before the accept timeout.
+# A malformed connection that was answered by Rust still counts as accepted.
+export fn serve_one(app, listener, timeout_ms=1000)
+    let incoming = native.accept(listener, timeout_ms)
+    if incoming == nil then
+        return false
+    end
+    if incoming.rejected then
+        return true
+    end
+    let req = request(incoming.method, incoming.target, dictionary_entries(incoming.headers), incoming.body)
+    let out = dispatch(app, req)
+    let head = req.method == "HEAD"
+    try
+        native.respond(incoming.connection, out.status, out.headers, out.body, head)
+    catch _
+        native.respond(incoming.connection, 500, {"content-type": "text/plain; charset=utf-8"}, "Internal Server Error", head)
+    end
+    return true
+end
+
+export fn serve(app, listener, max_connections=nil)
+    assert(max_connections == nil or (type_of(max_connections) == "integer" and max_connections > 0), "max_connections must be positive or nil")
+    let count = 0
+    while max_connections == nil or count < max_connections do
+        if serve_one(app, listener) then
+            count += 1
+        end
+    end
+    return count
+end
